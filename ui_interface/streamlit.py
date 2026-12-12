@@ -1,15 +1,19 @@
+import sys,os
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, PROJECT_ROOT)
 import streamlit as st
 from uuid import uuid4
 import requests
 import os
+from retry_streamlit import retry_streamlit
 
 AEP_BACKEND_URL = os.getenv("AEP_BACKEND_URL", "http://localhost:8000")
 BASE_URL = AEP_BACKEND_URL.rstrip("/")
 
+@retry_streamlit
 def start_app():
     try:
-
-        response = requests.get(url = f"{BASE_URL}/health")
+        response = requests.get(url = f"{BASE_URL}/health", timeout=(5,10)) # connect time out 5 seconds and read timeout for 10 secs
         response.raise_for_status()
         data = response.json()
 
@@ -18,23 +22,44 @@ def start_app():
         else:
             st.warning("AEP Application is not ready")
 
-    except requests.exceptions.ConnectionError:
-        st.error("AEP backend is not running")
-
-    except requests.exceptions.Timeout:
-        st.error("AEP health check timed out")
+    except (
+        requests.exceptions.ConnectionError,
+        requests.exceptions.Timeout,
+        requests.exceptions.HTTPError
+    ):
+        raise
 
     except Exception as e:
         st.error(f" Application initialization failed: {e}")
+        #return None
     
 def payload_send(user_name,thread_id,question):
     try:
-        response = requests.post(url = f"{BASE_URL}/chat", json = {"user_name" : user_name, "thread_id" : thread_id , "question":question}, timeout=(20,600))
+        response = requests.post(url = f"{BASE_URL}/chat", 
+                                 json = {"user_name" : user_name, "thread_id" : thread_id , "question":question}, 
+                                 timeout=(20,600)) # Withing 20 seconds it has to establish connect with FastAPI
+    
+        if response.status_code == 403:
+            guardrail_warning = response.json().get("detail", "Request blocked by security policies.")
+            st.warning(guardrail_warning)
+            return None
+
         response.raise_for_status()
+
         return response.json()
+    
     except requests.exceptions.Timeout:
-        st.error("Resume request timed out.")
+        st.error("Chat request timed out.")
         return None
+
+    except requests.exceptions.ConnectionError:
+        st.error("Unable to connect to AEP backend.")
+        return None
+
+    except requests.exceptions.HTTPError as e:
+        st.error(f"HTTP error: {e}")
+        return None
+    
     except Exception:
         st.error("Processing failed")
         return None
@@ -70,6 +95,10 @@ def interrupt(decisions: list[dict], thread_id:str, user_name:str, execution_id:
         st.session_state.resume_error = (
             f"Invalid JSON response from the backend: {e}"
         )
+        return None
+
+    except Exception as e:
+        st.session_state.resume_error = f"Unexpected error: {e}"
         return None
     
 st.set_page_config(page_title="Agentic Engineering Platform", layout="wide")

@@ -13,7 +13,7 @@ OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
 
 
 class llm_call:
- 
+  
     def __init__(self):
         self.port_api_key = os.getenv("PORTKEY_API")
         self.portkey_gateway_url = PORTKEY_GATEWAY_URL
@@ -33,7 +33,19 @@ class llm_call:
         
         return llm_open_ai
 
-llm_openai_luna = ChatOpenAI(model="gpt-6-Luna", api_key=OPENAI_API_KEY, use_responses_api=True, output_version="responses/v1",)
+    def open_ai_model(self):
+        llm_openai = ChatOpenAI(model="gpt-5.4-mini", api_key=OPENAI_API_KEY, use_responses_api=True, output_version="responses/v1",
+                                max_retries=3, timeout = 120)
+        # here  120 seconds applies to each individual LLM API request, not the entire AEP workflow.
+        # So, for OpenAI, we have covered:
+        #- Retry handling
+        #- Exponential backoff
+        #- Jitter
+        #- Request timeout
+        # Automatic retry for eligible rate-limit errors.
+        return llm_openai
+
+#llm_openai_luna = ChatOpenAI(model="gpt-6-Luna", api_key=OPENAI_API_KEY, use_responses_api=True, output_version="responses/v1",)
 
 
 

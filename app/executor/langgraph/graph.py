@@ -2,14 +2,14 @@ from app.schemas.custom_schemas import CustomState
 from app.schemas.agent_output_schema import AgentOutput
 from langgraph.graph import StateGraph, START , END 
 from app.executor.context_management.context_manager import ContextManager
-from config.llm_config import llm_call
+#from config.llm_config import llm_call
 from deepagents import create_deep_agent
 from langsmith.sandbox import SandboxClient  
 from app.executor.langgraph.prompt_1 import main_agent_system_prompt
 from app.middleware.tool_call_tracking_middleware.tool_tracking import state_Tool_Tracking
-from app.middleware.summarization_middleware.summarization_middleware import create_summarization_middleware
-from app.middleware.tool_retry_middleware.tool_retry import (
-    tool_error_retry_middleware, model_error_middleware, model_call_limit_middleware, tool_call_limit_middleware)
+#from app.middleware.summarization_middleware.summarization_middleware import create_summarization_middleware
+#from app.middleware.tool_retry_middleware.tool_retry import (
+    #tool_error_retry_middleware, model_error_middleware, model_call_limit_middleware, tool_call_limit_middleware)
 from app.middleware.context_editing_middleware.context_editing import context_editing_middleware
 from app.sub_agent.sub_agents_1 import sub_agent_caller
 from deepagents.backends import CompositeBackend
@@ -19,25 +19,24 @@ from langgraph.runtime import Runtime
 from langchain_core.runnables import RunnableConfig
 from app.backends.store.store import backend
 from app.artifacts_storage.azure_blob import BlobStorage
-from app.mcp.mcp_manager.mcp_manager import MCPManager
 from langchain.agents.middleware import HumanInTheLoopMiddleware
 from app.utilis.utilis import is_broken_mcp_session, normalize_agent_output, format_previous_question, sandbox_provision
 from app.utilis.interrupt_utilis import InterruptDefinition
 from langgraph.errors import GraphInterrupt
-from langchain.agents.middleware import ProviderToolSearchMiddleware
+#from langchain.agents.middleware import ProviderToolSearchMiddleware
 from langchain_core.prompts import ChatPromptTemplate
 from app.router.prompts import ROUTER_SYSTEM_PROMPT
 from app.router.schemas import RouteDecision
 from app.orchestration.orchestrator import RouteOrchestor
-from contextlib import AsyncExitStack
 from langgraph.types import Send
 import asyncio
 from langchain_core.messages import HumanMessage
-from app.memory.episodic_memory import EpisodicMemory
-from pprint import pformat
-from pprint import pprint
+from contextlib import AsyncExitStack
+#from app.memory.episodic_memory import EpisodicMemory
+#from pprint import pformat
+#from pprint import pprint
 #from langgraph.checkpoint.memory import MemorySaver
-from dataclasses import dataclass
+#from dataclasses import dataclass
 from logger.log import setup_logging
 log = setup_logging()
 
@@ -51,13 +50,14 @@ class AgentExecutor:
 
     try:
     
-        def __init__(self):
+        def __init__(self,mcp_manager):
             self.graph = StateGraph(CustomState)
             self.context_manager = ContextManager()
-            self.llm_factory = llm_call()
+            self.mcp_manager = mcp_manager
+            #self.llm_factory = llm_call()
 
             # MCP
-            self.mcp_manager = MCPManager(pool_size=5)
+            #self.mcp_manager = MCPManager(pool_size=1)
 
             # Sandbox
             self.client = SandboxClient()
@@ -93,12 +93,12 @@ class AgentExecutor:
             self.distructive_tools = None
             self.interrupt_on = {}
             self.discarded = False
-            self.exit_stack = AsyncExitStack()
+            #self.exit_stack = AsyncExitStack()
             self.sandbox_backend = None
             self.ls_sandbox = None
 
-        async def initialize(self):
-            self.store_backend = await backend.create(blob_storage=BlobStorage())  # Python automatically passes the backend class as cls.
+        async def initialize(self, exit_stack):
+            self.store_backend = await backend.create(exit_stack, blob_storage=BlobStorage())  # Python automatically passes the backend class as cls.
 
     except Exception:
         log.exception("Error while initializing graph")
@@ -274,6 +274,8 @@ class AgentExecutor:
             system_prompt = main_agent_system_prompt.replace("{user_memory_file}", user_memory_file)                     
             session_entry = await self.mcp_manager.acquire("github")
             mcp_tools = session_entry.tools
+
+
             #searchable_tools = [tool.name for tool in mcp_tools]
             interrupt = InterruptDefinition(session_entry.tools)
 
@@ -394,11 +396,13 @@ class AgentExecutor:
 
             if route_is_final and status == "success":
                 
-                return {"artifacts_id" : {agent_name : artifact_record.artifact_id}, "successful_route_executed" : {route_id: agent_name}, "final_answer": agent_output}
+                return {"artifacts_id" : {agent_name : artifact_record.artifact_id}, "successful_route_executed" : {route_id: agent_name}, 
+                        "final_answer": agent_output}
 
             elif route_is_final and status in ("failed","partial_success","blocked",):
 
-                return {"artifacts_id" : {agent_name : artifact_record.artifact_id}, "failed_route_executed" : {route_id: agent_name}, "final_answer": agent_output}
+                return {"artifacts_id" : {agent_name : artifact_record.artifact_id}, "failed_route_executed" : {route_id: agent_name}, 
+                        "final_answer": agent_output}
 
             elif status == "success":
                  
@@ -412,24 +416,17 @@ class AgentExecutor:
             raise
            
         except Exception as exc:
-
             log.exception("Error occured during execution of node deep_agent_executor")
-
-            if (session_entry is not None and is_broken_mcp_session(exc)):
+            if session_entry is not None and is_broken_mcp_session(exc):
+                broken_session = session_entry
                 log.warning("Broken MCP session detected | "
                             "server=%s",
                             session_entry.server_name
                             )
-
-                await self.mcp_manager.discard_and_replace(session_entry)
-
-                self.discarded = True
-                # Important:
-                # This session has already been discarded.
-                #
-                # Therefore finally must NOT release it.
+                # Prevent finally from releasing the broken session.
                 session_entry = None
-
+                await self.mcp_manager.discard_and_replace(broken_session)
+                self.discarded = True
             raise
 
         finally:

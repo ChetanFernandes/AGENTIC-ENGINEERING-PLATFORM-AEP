@@ -9,6 +9,10 @@ from app.schemas.agent_output_schema import AgentOutput
 from langchain_core.messages import AIMessage, ToolMessage
 from deepagents.backends import LangSmithSandbox
 from logger.log import setup_logging
+import asyncio
+from app.guardrails.bedrock_guardrail import BedrockGuardrail, GuardrailBlockedError
+guardril = BedrockGuardrail
+
 log = setup_logging()
 import re
 
@@ -368,6 +372,41 @@ def sandbox_provision(client):
         
     
 
+async def validate_agent_output(final_answer:AgentOutput,guardrail):
+    if not isinstance(final_answer,AgentOutput):
+        raise TypeError(f"Expected AgentOutput, received {type(final_answer).__name__}")
+    tasks = []
+    if final_answer.summary is not None:
+        tasks.append(guardrail.check_output(final_answer.summary))
     
+    if final_answer.result is not None:
+        tasks.append(guardrail.check_output(final_answer.result))
+
+    if final_answer.errors is not None:
+        for error in final_answer.errors:
+            tasks.extend(guardrail.check_output(error))
+        
+
+    cleaned_result = await asyncio.gather(*tasks)
+
+    index = 0
+
+    if final_answer.summary is not None:
+        final_answer.summary = cleaned_result[index]
+        index += 1
+
+    if final_answer.result is not None:
+        final_answer.result = cleaned_result[index]
+        index += 1
+
+    if final_answer.errors is not None:
+        final_answer.errors = cleaned_result[index:]
+
+    return final_answer
+
+
+
+
     
+
     

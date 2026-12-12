@@ -1,3 +1,4 @@
+'''
 import asyncio
 import uvicorn
 
@@ -13,3 +14,4 @@ if __name__ == "__main__":
         reload=True,
         reload_excludes=["fast_api/api_layer.py"]
     )
+'''

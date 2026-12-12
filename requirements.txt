@@ -62,6 +62,7 @@ fastapi
 portkey_ai 
 fastapi 
 uvicorn
+boto3
 
 
 

@@ -20,7 +20,13 @@ class BlobStorage:
                         f"https://"
                         f"{self.account_name}"
                         ".blob.core.windows.net"),
-                    credential=self.credential
+                        credential=self.credential,
+                        retry_total=3,
+                        retry_connect=3,
+                        retry_read=3,
+                        retry_status=3,
+                        retry_backoff_factor=0.8,
+                        retry_backoff_max=60
                 )
             self.container_client = (self.service.get_container_client(container = self.container))
             
@@ -30,9 +36,13 @@ class BlobStorage:
             log.exception("Blob initlization failed")
 
     def save_file(self,path:str, data):
-        blob_client = self.container_client.get_blob_client(path)
-        blob_client.upload_blob(data, overwrite=True)
-        log.info("Agent_output_saved_successfully to:%s",path)
+        try:
+            blob_client = self.container_client.get_blob_client(path)
+            blob_client.upload_blob(data, overwrite=True)
+            log.info("Agent_output_saved_successfully to:%s",path)
+        except Exception:
+            log.exception("Failed to save blob: %s", path)
+            raise
 
 
     def read_file(self,path:str) -> str:

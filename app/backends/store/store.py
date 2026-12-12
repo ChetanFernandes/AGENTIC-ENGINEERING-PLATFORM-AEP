@@ -4,7 +4,8 @@ from deepagents.backends.utils import create_file_data
 from app.permession_management.permession_wrapper import PolicyWrapper
 from pathlib import Path
 from uuid import uuid4
-from langgraph.store.postgres import PostgresStore
+#from langgraph.store.postgres import PostgresStore
+from langgraph.store.postgres import AsyncPostgresStore
 from config.database_config import DB_URI
 from app.schemas.custom_schemas import ArtifactRecord
 from app.artifacts_storage.artifcats_storage import ArtifactStorage
@@ -15,23 +16,46 @@ from langchain.tools import tool, ToolRuntime
 import os
 log = setup_logging()
 import asyncio
-
-
+from contextlib import AsyncExitStack
+from app.utilis.postgress_sql_retry import retry_postgres
 
 class backend:
 
-    def __init__(self, blob_storage):
-        self.store_context = PostgresStore.from_conn_string(DB_URI)  # "Create a LangGraph Store that uses my PostgreSQL database."
-        self.store = self.store_context.__enter__() # "Actually enter that connection and give me the Store object."
-        self.store.setup()  # ensures the Store's PostgreSQL tables are initialized.
+    def __init__(self, exit_stack, blob_storage,):
+        #self.store_context = exit_stack.enter_async_context(AsyncPostgresStore.from_conn_string(DB_URI))  # "Create a LangGraph Store that uses my PostgreSQL database."
+        #self.store_context.setup()  # ensures the Store's PostgreSQL tables are initialized.
+        #self.store = self.store_context.__enter__() # "Actually enter that connection and give me the Store object."
+        self.exit_stack = exit_stack
+        self.store = None
         self.artifact_storage = ArtifactStorage()
         self.blob_storage = blob_storage
 
+
+    async def _initialize_store(self, exit_stack):
+        attempt_stack = AsyncExitStack()
+        try:
+            store = await attempt_stack.enter_async_context(AsyncPostgresStore.from_conn_string(DB_URI))
+            await store.setup()
+
+        except Exception:
+            await attempt_stack.aclose()
+            raise
+        else:
+            exit_stack.push_async_callback(attempt_stack.aclose)
+            self.store = store
+
     @classmethod # means the method belongs to the class rather than a specific object.
-    async def create(cls,blob_storage): #cls refers to the class itself, such as backend.
-        instance = cls(blob_storage) # is equivalent to instance = backend(blob_storge)
-        await instance.update_defaults()
+    async def create(cls,exit_stack, blob_storage): # cls refers to the class itself, such as backend.
+        instance = cls(exit_stack, blob_storage) # is equivalent to instance = backend(blob_storge) # This is the exact moment your backend.__init__() function is called.
+        await retry_postgres(operation = lambda: instance._initialize_store(exit_stack), operation_name="Initialize PostgreSQL Store")
+        # Retry default agent file initialization
+        await retry_postgres(operation=instance.update_defaults,operation_name="Initialize default agent files")
         return instance
+    
+        #instance.store = await exit_stack.enter_async_context(AsyncPostgresStore.from_conn_string(DB_URI))       # Enter the asynchronous PostgreSQL Store context
+        #await instance.store.setup()  # This creates the required LangGraph Store tables and runs its database migrations
+        #await instance.update_defaults()
+        #return instance
     
 
     async def update_defaults(self):
@@ -260,7 +284,6 @@ class backend:
     # ----------------------close----------------------------------
 
 
-        
     def close(self):
         self.store_context.__exit__(None, None, None)
         

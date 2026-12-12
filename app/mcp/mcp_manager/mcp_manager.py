@@ -6,6 +6,7 @@ from fastmcp import Client
 import os
 from fastmcp.client.group import ClientGroup
 from fastmcp.client.auth import BearerAuth
+from app.utilis.retry_mcp import retry_mcp
 
 from logger.log import setup_logging
 log = setup_logging()
@@ -25,9 +26,8 @@ class MCPSessionEntry():
 
 class MCPManager():
 
-    def __init__(self, pool_size:int = 1):
-        #client_group, client_factories:dict
-
+    def __init__(self, exit_stack:AsyncExitStack, pool_size:int):
+        self.agent_exit_stack = exit_stack
         self.pool_size = pool_size
 
         def create_github_client():
@@ -45,6 +45,7 @@ class MCPManager():
             
             except Exception:
                 log.exception("MCP_initilozation_failed")
+                raise
         
         self.client_factories = {"github_1": create_github_client, "github_2": create_github_client,}
 
@@ -63,20 +64,18 @@ class MCPManager():
         # when a session is released back to a pool.
         self.pool_condition = asyncio.Condition()
 
-
+    @retry_mcp
     async def _create_session(self,server_name:str) -> MCPSessionEntry:
+        exit_stack = AsyncExitStack() # Create a temporary stack
         try:
             log.info("MCP SESSION CREATE START | server=%s", server_name)
 
             # Create a NEW Client for every pool entry
             client = self.client_factories[server_name]()
 
-            # Each connection owns its own lifecycle
-            exit_stack = AsyncExitStack()
-
             adapter = MCPAdapter(client)
 
-            session = await exit_stack.enter_async_context(adapter)
+            session = await exit_stack.enter_async_context(adapter) # Establshes MCP conenciton
 
             #Discover tools only once per server
             if server_name not in self.tools_cache:
@@ -86,7 +85,10 @@ class MCPManager():
                 tools = self.tools_cache[server_name]
 
             log.info("MCP SESSION CREATE SUCCESS | server=%s",server_name)
-         
+
+            # Register session cleanup with the main application ExitStack
+            self.agent_exit_stack.push_async_callback(exit_stack.aclose) # You're registering the temporary session stack's cleanup function with the main application stack.
+
             return MCPSessionEntry(
                 server_name = server_name,
                 client=client,
@@ -97,32 +99,56 @@ class MCPManager():
                 exit_stack=exit_stack
             )
 
-        except Exception:
-            log.exception("MCP SESSION CREATE FAILED | server=%s", server_name,)
+        except BaseException:
+            # Clean up resources if session creation fails
+            await exit_stack.aclose()
+            log.exception("MCP SESSION CREATE FAILED | server=%s",server_name)
             raise
 
 
-    async def start(self):
+    async def create_connection_pool_mcp_server(self):
         """
         Create connection pools for every physical MCP server.
-
         Example with pool_size=2:
-
             github_1 -> [S1, S2]
             github_2 -> [S1, S2]
         """
         log.info("MCP MANAGER START | pool_size=%s", self.pool_size)
-        for server_name in self.client_group.clients: # Python treats iteration over a dictionary as iteration over its keys.
-            # Pool for this server
+
+        for server_name in self.client_group.clients:
+            # Avoid recreating an already initiliazed pool
+            if server_name in self.session_pools:
+                continue
+
             log.info("MCP POOL CREATE | server=%s | pool_size=%s", server_name, self.pool_size)
             queue = asyncio.Queue(maxsize=self.pool_size) # This one creates empty box
-            # Create N independent clients/sessions
-            for _ in range(self.pool_size):
-                entry = await self._create_session(server_name)
-                await queue.put(entry)
+            # Keep track of sessions created for this pool
+            created_sessions = []
+            try:
+                # Create N independent clients/sessions
+                for _ in range(self.pool_size):
+                    entry = await self._create_session(server_name)
+                    created_sessions.append(entry)
+                    await queue.put(entry)
 
-            self.session_pools[server_name] = queue
-            log.info("MCP POOL READY | server=%s | available=%s", server_name, queue.qsize())
+                 # Register pool only after all sessions are created
+                self.session_pools[server_name] = queue
+                log.info(
+                    "MCP POOL READY | server=%s | available=%s",
+                    server_name,
+                    queue.qsize()
+                )
+            except BaseException:
+                log.exception(
+                    "MCP POOL CREATION FAILED | server=%s",
+                    server_name
+                )
+
+                # Close all sessions created for this incomplete pool
+                for entry in created_sessions:
+                    await entry.exit_stack.aclose()
+
+                raise
 
         log.info("MCP MANAGER START COMPLETE")
 
@@ -165,12 +191,9 @@ class MCPManager():
                 # Check all physical servers for an
                 # immediately available session.
                 for server_name in physical_servers:
-
                     queue = self.session_pools[server_name]
-
                     try:
                         session_entry = queue.get_nowait()
-
                     except asyncio.QueueEmpty:
                         continue
 
@@ -231,30 +254,19 @@ class MCPManager():
         connection in the same physical server pool.
         """
         server_name = session_entry.server_name
-        log.warning(
-            "MCP DISCARD SESSION | server=%s",
-            server_name
-        )
+        log.warning("MCP DISCARD SESSION | server=%s",server_name)
 
-        # Close the broken conenction
+        # 1. Close the broken connection
         try:
             await session_entry.exit_stack.aclose()
         except Exception:
+            log.exception("MCP SESSION CLOSE FAILED | server=%s", server_name)
 
-            log.exception(
-                "MCP SESSION CLOSE FAILED | server=%s",
-                server_name
-            )
-
-        # Create a completely new connection
+        # 2. Create a replacement connection
         replacement = await self._create_session(server_name)
 
-        # --------------------------------------------------
-        # Return replacement to same physical pool
-        # --------------------------------------------------
+        # 3. Return replacement to the pool
         async with self.pool_condition:
-
-            # Return replacement to the pool
             await self.session_pools[server_name].put(replacement)
             log.info(
                 "MCP SESSION REPLACED | server=%s | available=%s",
@@ -270,7 +282,6 @@ class MCPManager():
     async def close(self):
         """
         Close all currently available MCP sessions.
-
         Sessions currently checked out by agents must first be
         released before they can be closed by this method.
         """
@@ -286,23 +297,13 @@ class MCPManager():
 
             while not queue.empty():
 
-                session_entry = await queue.get()
-
+                session_entry = await queue.get() # Takes a session out of the pool.
+ 
                 try:
-
                     await session_entry.exit_stack.aclose()
-
-                    log.info(
-                        "MCP SESSION CLOSED | server=%s",
-                        server_name
-                    )
-
+                    log.info("MCP SESSIONs available in pool closed not used ones | server=%s",server_name)
                 except Exception:
-
-                    log.exception(
-                        "MCP SESSION CLOSE FAILED | server=%s",
-                        server_name
-                    )
+                    log.exception("MCP SESSION CLOSE FAILED | server=%s",server_name)
 
 
 
